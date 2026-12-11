@@ -106,8 +106,17 @@ def parse(xlsx_bytes):
         "基金每單位淨值": "nav_per_unit",
     }
     header_row = None
+    futures_header_row = None
     cols = {}
+    fcols = {}
     for rnum in sorted(rows):
+        # Since 2026-12-02 the xlsx appends a futures table (期貨代號/期貨名稱/
+        # 口數/金額/權重(%)) below the stock holdings.
+        if futures_header_row is None and "期貨代號" in rows[rnum].values():
+            futures_header_row = rnum
+            for col, label in rows[rnum].items():
+                fcols[label] = col
+            continue
         a = rows[rnum].get("A", "")
         m = re.search(r"日期[:：]\s*(\d{4}/\d{2}/\d{2})", a)
         if m:
@@ -132,6 +141,8 @@ def parse(xlsx_bytes):
         for rnum in sorted(rows):
             if rnum <= header_row:
                 continue
+            if futures_header_row is not None and rnum >= futures_header_row:
+                break
             row = rows[rnum]
             code = row.get(c_code, "")
             if not code:
@@ -145,13 +156,38 @@ def parse(xlsx_bytes):
                     "weight": _to_pct(row.get(c_wt)),
                 }
             )
-    # Source only publishes the stock holdings table (no cash/futures
-    # breakdown), so the non-stock residual can only be shown as one bucket.
-    stock_weight = round(sum(h["weight"] or 0 for h in holdings), 6)
-    cash_other_weight = round(max(0.0, 100 - stock_weight), 6)
-    allocation = {"stock": stock_weight, "futures": 0.0, "cash_other": cash_other_weight}
+    # --- futures table (present since 2026-12-02) ---
+    futures = []
+    if futures_header_row is not None:
+        f_code = fcols.get("期貨代號")
+        for rnum in sorted(rows):
+            if rnum <= futures_header_row:
+                continue
+            row = rows[rnum]
+            code = row.get(f_code, "")
+            if not code:
+                continue
+            futures.append(
+                {
+                    "code": code,
+                    "name": row.get(fcols.get("期貨名稱"), ""),
+                    "contracts": _to_int(row.get(fcols.get("口數"))),
+                    "amount": _to_int(row.get(fcols.get("金額"))),
+                    "weight": _to_pct(row.get(fcols.get("權重(%)"))),
+                }
+            )
 
-    return {**meta, "n_holdings": len(holdings), "holdings": holdings, "allocation": allocation}
+    # Cash is not published, so the residual after stocks and futures is
+    # shown as one cash/other bucket (same convention as the other modules).
+    stock_weight = round(sum(h["weight"] or 0 for h in holdings), 6)
+    futures_weight = round(sum(f["weight"] or 0 for f in futures), 6)
+    cash_other_weight = round(max(0.0, 100 - stock_weight - futures_weight), 6)
+    allocation = {"stock": stock_weight, "futures": futures_weight, "cash_other": cash_other_weight}
+
+    out = {**meta, "n_holdings": len(holdings), "holdings": holdings, "allocation": allocation}
+    if futures:
+        out["futures"] = futures
+    return out
 
 
 def fetch_parse(date_yyyymmdd, timeout=30):
